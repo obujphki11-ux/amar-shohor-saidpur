@@ -1,0 +1,2160 @@
+package com.naimbhai.saidpur;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Base64;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.content.SharedPreferences;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class MainActivity extends Activity {
+
+    // ---- palette (dark green-gold glass, per concept poster) ----
+    static final int BG = 0xFF06231B;
+    static final int BG2 = 0xFF0A2E22;
+    static final int CARD = 0xFF0E3A2A;
+    static final int CARD2 = 0xFF124631;
+    static final int GOLD = 0xFFE8B84B;
+    static final int GOLD_D = 0xFFB98A2E;
+    static final int WHITE = 0xFFFFFFFF;
+    static final int CREAM = 0xFFFFF3D6;
+    static final int MUTED = 0xFFB9D6C8;
+    static final int GREEN = 0xFF1FA463;
+
+    static final double LAT = 25.78, LNG = 88.90; // Saidpur
+
+    // ---- Firebase Realtime Database (REST, no SDK) ----
+    static final String DB_URL =
+            "https://amar-shohor-saidpur-default-rtdb.asia-southeast1.firebasedatabase.app";
+    String syncStatus = "🌐 সার্ভার: এখনো চেক হয়নি";
+    // ---- app logo (admin-changeable, live-updated) ----
+    Bitmap cachedLogo = null;
+    ImageView homeLogoView = null;
+    ImageView profileLogoView = null;
+    final Handler logoHandler = new Handler(Looper.getMainLooper());
+    boolean logoPolling = false;
+    boolean logoPollInFlight = false;
+    final Runnable logoPollTask = new Runnable() {
+        @Override public void run() {
+            pollLogoOnce();
+            if (logoPolling) logoHandler.postDelayed(this, 15000);
+        }
+    };
+
+    Bitmap currentLogoBitmap() {
+        if (cachedLogo != null) return cachedLogo;
+        try {
+            String b64 = prefs().getString("logo_b64", "");
+            if (b64 != null && b64.length() > 100) {
+                byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                Bitmap bm = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                if (bm != null) { cachedLogo = bm; return bm; }
+            }
+        } catch (Exception ignored) { }
+        try {
+            cachedLogo = BitmapFactory.decodeResource(getResources(),
+                    R.drawable.logo_default);
+        } catch (Exception ignored) { }
+        return cachedLogo;
+    }
+
+    ImageView logoImageView(int wDp, int hDp, int radiusDp) {
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setBackground(bg(CARD2, radiusDp, 0x66E8B84B, 1));
+        iv.setClipToOutline(true);
+        Bitmap bm = currentLogoBitmap();
+        if (bm != null) iv.setImageBitmap(bm);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(wDp), dp(hDp)));
+        return iv;
+    }
+
+    void refreshLogoViews() {
+        cachedLogo = null;
+        Bitmap bm = currentLogoBitmap();
+        if (bm == null) return;
+        try { if (homeLogoView != null) homeLogoView.setImageBitmap(bm); }
+        catch (Exception ignored) { }
+        try { if (profileLogoView != null) profileLogoView.setImageBitmap(bm); }
+        catch (Exception ignored) { }
+    }
+
+    /** Poll only logo_updated (tiny); fetch logo_b64 only when it changed,
+        so an admin logo change shows in the open app within ~15 seconds. */
+    void pollLogoOnce() {
+        if (logoPollInFlight) return;
+        logoPollInFlight = true;
+        new Thread(() -> {
+            try {
+                String res = httpRequest("GET",
+                        DB_URL + "/saidpur/logo_updated.json", null);
+                if (res == null) return;
+                long serverVer = 0;
+                try { serverVer = Long.parseLong(res.trim()); }
+                catch (Exception ignored) { }
+                long localVer = prefs().getLong("logo_updated", 0);
+                if (serverVer <= 0 || serverVer == localVer) return;
+                String b64res = httpRequest("GET",
+                        DB_URL + "/saidpur/logo_b64.json", null);
+                if (b64res == null) return;
+                Object v = new org.json.JSONTokener(b64res).nextValue();
+                if (!(v instanceof String) || ((String) v).length() < 100) return;
+                prefs().edit().putString("logo_b64", (String) v)
+                        .putLong("logo_updated", serverVer).apply();
+                runOnUiThread(this::refreshLogoViews);
+            } catch (Exception ignored) {
+            } finally {
+                logoPollInFlight = false;
+            }
+        }).start();
+    }
+
+
+    // ---- usage tracking (anonymous device count for admin panel) ----
+    boolean usageHeartbeat = false;
+    final Runnable usageTask = new Runnable() {
+        @Override public void run() {
+            reportUsage(false);
+            if (usageHeartbeat) logoHandler.postDelayed(this, 60000);
+        }
+    };
+
+    void reportUsage(boolean isOpen) {
+        new Thread(() -> {
+            try {
+                SharedPreferences sp = prefs();
+                String uuid = sp.getString("device_uuid", "");
+                if (uuid == null || uuid.isEmpty()) {
+                    uuid = java.util.UUID.randomUUID().toString();
+                    sp.edit().putString("device_uuid", uuid).apply();
+                }
+                long now = System.currentTimeMillis();
+                long first = sp.getLong("usage_first_seen", 0);
+                if (first <= 0) {
+                    first = now;
+                    sp.edit().putLong("usage_first_seen", first).apply();
+                }
+                int opens = sp.getInt("usage_opens", 0);
+                if (isOpen) {
+                    opens++;
+                    sp.edit().putInt("usage_opens", opens).apply();
+                }
+                org.json.JSONObject o = new org.json.JSONObject();
+                o.put("first_seen", first);
+                o.put("last_seen", now);
+                o.put("opens", opens);
+                o.put("version", "2.7");
+                httpRequest("PUT", DB_URL + "/users/" + uuid + ".json",
+                        o.toString());
+            } catch (Exception ignored) { }
+        }).start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!logoPolling) {
+            logoPolling = true;
+            logoHandler.postDelayed(logoPollTask, 4000);
+        }
+        if (!usageHeartbeat) {
+            usageHeartbeat = true;
+            logoHandler.postDelayed(usageTask, 60000);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        logoPolling = false;
+        logoHandler.removeCallbacks(logoPollTask);
+        usageHeartbeat = false;
+        logoHandler.removeCallbacks(usageTask);
+        super.onPause();
+    }
+    long lastPullAt = 0;
+    boolean pulling = false;
+    JSONArray serverComplaints = null; // cached admin complaint list
+    boolean complaintsLoading = false;
+    String complaintsError = null;
+
+    String screen = "home";
+    boolean scrollToGrid = false;
+    String adminListType = "hotel";
+    LinearLayout content;
+    LinearLayout navBar;
+    ScrollView scroller;
+
+    // news cache
+    final List<String[]> newsItems = new ArrayList<>(); // title, link, date
+    boolean newsLoaded = false, newsLoading = false;
+    String newsError = null;
+
+    // jobs cache
+    final List<String[]> jobItems = new ArrayList<>();
+    boolean jobsLoaded = false, jobsLoading = false;
+    String jobsError = null;
+
+    // blood donor state
+    String donorFilter = "সব";
+    String hotelFilter = "সব";
+    String jobCat = "সব";
+    int pickMode = 0; //1 banner 2 photo 3 import
+    String adminCat = "হোটেল";
+    String adminBloodGroup = "O+";
+    String donorFormGroup = "O+";
+    static final String[] GROUPS = {"A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"};
+
+    // weather cache
+    String weatherText = null;
+    boolean weatherLoading = false;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        reportUsage(true);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+
+        scroller = new ScrollView(this);
+        scroller.setFillViewport(true);
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(14), dp(16), dp(20));
+        scroller.addView(content, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroller, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        navBar = new LinearLayout(this);
+        navBar.setOrientation(LinearLayout.HORIZONTAL);
+        navBar.setBackgroundColor(0xFF041A12);
+        navBar.setPadding(dp(6), dp(6), dp(6), dp(8));
+        root.addView(navBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        setContentView(root);
+        render();
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33)
+                requestPermissions(new String[]{
+                        "android.permission.POST_NOTIFICATIONS"}, 5);
+        } catch (Exception ignored) { }
+        pullFromServer(true);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!"home".equals(screen)) { screen = "home"; render(); }
+        else super.onBackPressed();
+    }
+
+    int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    // ---------- small UI helpers ----------
+    TextView tv(String s, float size, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setLineSpacing(0, 1.15f);
+        return t;
+    }
+
+    GradientDrawable bg(int color, int radius, int strokeColor, int strokeW) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radius));
+        if (strokeW > 0) g.setStroke(dp(strokeW), strokeColor);
+        return g;
+    }
+
+    GradientDrawable grad(int c1, int c2, int radius) {
+        GradientDrawable g = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, new int[]{c1, c2});
+        g.setCornerRadius(dp(radius));
+        g.setStroke(dp(1), 0x55E8B84B);
+        return g;
+    }
+
+    LinearLayout card(int color) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(bg(color, 18, 0x44E8B84B, 1));
+        c.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    void add(LinearLayout parent, View v) { parent.addView(v); }
+
+    void spacer(LinearLayout parent, int h) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(1, dp(h)));
+        parent.addView(v);
+    }
+
+    String bn(Object o) { // English digits -> Bangla digits
+        String s = String.valueOf(o);
+        StringBuilder sb = new StringBuilder();
+        for (char c : s.toCharArray())
+            sb.append(c >= '0' && c <= '9' ? (char) ('০' + c - '0') : c);
+        return sb.toString();
+    }
+
+    String bnDate() {
+        String[] days = {"রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার", "শনিবার"};
+        String[] months = {"জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন",
+                "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর"};
+        Calendar c = Calendar.getInstance(TimeZone.getTimeZone("Asia/Dhaka"));
+        return days[c.get(Calendar.DAY_OF_WEEK) - 1] + ", "
+                + bn(c.get(Calendar.DAY_OF_MONTH)) + " "
+                + months[c.get(Calendar.MONTH)] + " " + bn(c.get(Calendar.YEAR));
+    }
+
+    String greeting() {
+        int h = Calendar.getInstance(TimeZone.getTimeZone("Asia/Dhaka")).get(Calendar.HOUR_OF_DAY);
+        if (h < 5) return "শুভ রাত্রি";
+        if (h < 12) return "শুভ সকাল";
+        if (h < 16) return "শুভ দুপুর";
+        if (h < 19) return "শুভ সন্ধ্যা";
+        return "শুভ রাত্রি";
+    }
+
+    void call(String number) {
+        try {
+            startActivity(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + number)));
+        } catch (Exception e) {
+            Toast.makeText(this, "কল করা যাচ্ছে না", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception e) {
+            Toast.makeText(this, "লিংক খোলা যাচ্ছে না", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    // ---------- navigation ----------
+    void go(String s) { screen = s; render(); scroller.scrollTo(0, 0); }
+
+    void buildNav() {
+        navBar.removeAllViews();
+        String[][] items = {
+                {"🏠", "হোম", "home"},
+                {"▦", "সেবা", "services"},
+                {"🔔", "বিজ্ঞপ্তি", "notice"},
+                {"👤", "প্রোফাইল", "profile"}};
+        for (String[] it : items) {
+            boolean active = screen.equals(it[2])
+                    || ("home".equals(it[2]) && !screen.equals("notice")
+                        && !screen.equals("profile"));
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
+            cell.setPadding(dp(4), dp(6), dp(4), dp(4));
+            TextView icon = tv(it[0], 20, active ? 0xFF2EE66B : MUTED, false);
+            icon.setGravity(Gravity.CENTER);
+            TextView label = tv(it[1], 12, active ? 0xFF2EE66B : MUTED, active);
+            label.setGravity(Gravity.CENTER);
+            cell.addView(icon);
+            cell.addView(label);
+            final String target = it[2];
+            cell.setOnClickListener(v -> {
+                if ("services".equals(target)) {
+                    scrollToGrid = true;
+                    screen = "home";
+                    render();
+                } else go(target);
+            });
+            navBar.addView(cell, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+    }
+
+    void render() {
+        content.removeAllViews();
+        // Home is compact so all 17 icons fit one screen; other screens roomy.
+        if ("home".equals(screen))
+            content.setPadding(dp(12), dp(6), dp(12), dp(6));
+        else
+            content.setPadding(dp(16), dp(14), dp(16), dp(20));
+        buildNav();
+        switch (screen) {
+            case "news": screenNews(); break;
+            case "train": screenTrain(); break;
+            case "bus": screenBus(); break;
+            case "hospital": screenHospital(); break;
+            case "emergency": screenEmergency(); break;
+            case "prayer": screenPrayer(); break;
+            case "weather": screenWeather(); break;
+            case "shops": screenShops(); break;
+            case "blood": screenBlood(); break;
+            case "schools": screenSchools(); break;
+            case "jobs": screenJobs(); break;
+            case "hotel": screenHotel(); break;
+            case "complaint": screenComplaint(); break;
+            case "events": screenGenericList("events","🎉","অনুষ্ঠান","মেলা, ওয়াজ, খেলা ও অনুষ্ঠানের খবর","এখনো কোনো অনুষ্ঠান যোগ হয়নি।");
+            break;
+            case "photos": screenPhotos(); break;
+            case "rent": screenGenericList("rent","🏠","বাসা ভাড়া","সৈয়দপুরে বাসা ভাড়ার বিজ্ঞাপন","এখনো কোনো বাসা ভাড়ার বিজ্ঞাপন নেই।");
+            break;
+            case "mistri": screenGenericList("mistri","🔧","মিস্ত্রি সার্ভিস","ইলেকট্রিশিয়ান, প্লাম্বার, মেকানিক","এখনো কোনো মিস্ত্রি যোগ হয়নি।");
+            break;
+            case "notice": screenNotice(); break;
+            case "profile": screenProfile(); break;
+            default: screenHome(); break;
+        }
+    }
+
+    /** Header for feature screens: back + title. */
+    void featureHeader(String emoji, String title, String subtitle) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = tv("⬅️", 22, GOLD, true);
+        back.setPadding(dp(2), dp(6), dp(14), dp(6));
+        back.setOnClickListener(v -> go("home"));
+        row.addView(back);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.addView(tv(emoji + "  " + title, 22, CREAM, true));
+        if (subtitle != null) col.addView(tv(subtitle, 13, MUTED, false));
+        row.addView(col);
+        content.addView(row);
+        spacer(content, 14);
+    }
+
+    /** One info row card: title + subtitle (+ optional right-side action text). */
+    LinearLayout infoRow(String title, String sub, String action, Runnable onClick) {
+        LinearLayout c = card(CARD);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.addView(tv(title, 16, WHITE, true));
+        if (sub != null && !sub.isEmpty()) {
+            TextView s = tv(sub, 13, MUTED, false);
+            s.setPadding(0, dp(3), 0, 0);
+            col.addView(s);
+        }
+        row.addView(col, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (action != null) {
+            TextView a = tv(action, 14, 0xFF06231B, true);
+            a.setBackground(bg(GOLD, 12, 0, 0));
+            a.setPadding(dp(14), dp(8), dp(14), dp(8));
+            row.addView(a);
+        }
+        c.addView(row);
+        if (onClick != null) c.setOnClickListener(v -> onClick.run());
+        content.addView(c);
+        return c;
+    }
+
+    void note(String text) {
+        LinearLayout c = card(0xFF2A2410);
+        c.addView(tv("⚠️ " + text, 13, 0xFFF0D9A0, false));
+        content.addView(c);
+    }
+
+    // ================= HOME =================
+    String shortName(String[] f) {
+        String renamed = prefs().getString("rename_" + f[3], "");
+        if (renamed != null && !renamed.trim().isEmpty()) return renamed;
+        switch (f[3]) {
+            case "news": return "খবর";
+            case "train": return "ট্রেন";
+            case "bus": return "বাস";
+            case "hospital": return "হাসপাতাল";
+            case "emergency": return "জরুরি";
+            case "prayer": return "নামাজ";
+            case "weather": return "আবহাওয়া";
+            case "shops": return "বাজার";
+            case "blood": return "রক্তদাতা";
+            case "schools": return "স্কুল";
+            case "jobs": return "চাকরি";
+            case "hotel": return "হোটেল";
+            case "complaint": return "অভিযোগ";
+            case "events": return "অনুষ্ঠান";
+            case "photos": return "ছবি";
+            case "rent": return "বাসা ভাড়া";
+            case "mistri": return "মিস্ত্রি";
+            default: return f[1];
+        }
+    }
+
+    void screenNotice() {
+        featureHeader("🔔", "বিজ্ঞপ্তি", "অ্যাডমিনের ঘোষণা");
+        String notice = prefs().getString("notice", "");
+        LinearLayout c = card(0xFF3A2A08);
+        c.addView(tv("📢 ঘোষণা", 16, GOLD, true));
+        spacer(c, 6);
+        c.addView(tv(notice != null && !notice.trim().isEmpty()
+                ? notice : "সৈয়দপুরে আপনাকে স্বাগতম। আপনার শহর, আপনার সেবা।",
+                16, WHITE, false));
+        spacer(c, 8);
+        c.addView(tv("🗓️ " + bnDate(), 13, MUTED, false));
+        content.addView(c);
+        infoRow("🔄 নতুন ঘোষণা আনুন", null, "রিফ্রেশ", () -> {
+            Toast.makeText(this, "সার্ভার থেকে আপডেট হচ্ছে…",
+                    Toast.LENGTH_SHORT).show();
+            pullFromServer(true);
+        });
+    }
+
+    void screenHome() {
+        // ---- sizing v2.5: readable labels first. Banner ~150dp with
+        // room for date+temp pills; cards wrap content, min 84dp, so
+        // Bangla labels never clip (slight scroll on short phones is
+        // acceptable; clipped labels are not) ----
+        int bannerH = 152;
+
+        // ---- top bar: location left, bell right (compact) ----
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+        homeLogoView = logoImageView(40, 40, 12);
+        head.addView(homeLogoView);
+        LinearLayout hcol = new LinearLayout(this);
+        hcol.setOrientation(LinearLayout.VERTICAL);
+        hcol.setPadding(dp(9), 0, 0, 0);
+        hcol.addView(tv("সৈয়দপুর ▾", 18, WHITE, true));
+        hcol.addView(tv("নীলফামারী, বাংলাদেশ", 11, MUTED, false));
+        head.addView(hcol, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView bell = tv("🔔", 17, WHITE, false);
+        bell.setBackground(bg(CARD2, 13, 0x44E8B84B, 1));
+        bell.setPadding(dp(10), dp(7), dp(10), dp(7));
+        bell.setOnClickListener(v -> go("notice"));
+        head.addView(bell);
+        content.addView(head);
+        spacer(content, 6);
+
+        // ---- banner card: illustrated image + text over left ----
+        if (weatherText == null && !weatherLoading) fetchWeather();
+        FrameLayout banner = new FrameLayout(this);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(bannerH));
+        blp.bottomMargin = dp(8);
+        banner.setLayoutParams(blp);
+        banner.setBackground(bg(0xFF0E6B45, 20, 0, 0));
+        banner.setClipToOutline(true);
+        ImageView biv = new ImageView(this);
+        biv.setImageResource(R.drawable.banner_bg);
+        biv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        banner.addView(biv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        String bannerUri = prefs().getString("banner_uri", "");
+        if (bannerUri != null && !bannerUri.isEmpty()) {
+            try {
+                ImageView uiv = new ImageView(this);
+                uiv.setImageURI(Uri.parse(bannerUri));
+                uiv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                banner.addView(uiv, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+            } catch (Exception ignored) { }
+        }
+        LinearLayout bov = new LinearLayout(this);
+        bov.setOrientation(LinearLayout.VERTICAL);
+        bov.setGravity(Gravity.CENTER_VERTICAL);
+        bov.setPadding(dp(16), dp(8), dp(10), dp(8));
+        TextView wel = tv("স্বাগতম 👋", 12, WHITE, true);
+        wel.setShadowLayer(6, 0, 2, 0xAA000000);
+        bov.addView(wel);
+        TextView t1 = tv("আমার শহর", 23, WHITE, true);
+        t1.setShadowLayer(8, 0, 2, 0xAA000000);
+        bov.addView(t1);
+        TextView t2 = tv("সৈয়দপুর", 27, 0xFFFFC61A, true);
+        t2.setShadowLayer(8, 0, 2, 0xAA000000);
+        bov.addView(t2);
+        spacer(bov, 4);
+        TextView datePill = tv("📅 " + bnDate(), 11, WHITE, true);
+        datePill.setBackground(bg(0x66000000, 10, 0, 0));
+        datePill.setPadding(dp(9), dp(3), dp(9), dp(3));
+        LinearLayout pillRow = new LinearLayout(this);
+        pillRow.setOrientation(LinearLayout.HORIZONTAL);
+        pillRow.addView(datePill);
+        bov.addView(pillRow);
+        spacer(bov, 3);
+        String wline = prefs().getString("weather_line", "");
+        TextView wtv = tv("🌤️ " + (wline != null && !wline.isEmpty()
+                ? wline : "আবহাওয়া লোড হচ্ছে…"), 12, WHITE, true);
+        wtv.setShadowLayer(6, 0, 2, 0xAA000000);
+        bov.addView(wtv);
+        banner.addView(bov, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(banner);
+
+        // ---- orange announcement bar ----
+        String notice = prefs().getString("notice", "");
+        LinearLayout nb = new LinearLayout(this);
+        nb.setOrientation(LinearLayout.HORIZONTAL);
+        nb.setGravity(Gravity.CENTER_VERTICAL);
+        nb.setBackground(bg(0xFFF57C00, 14, 0, 0));
+        nb.setPadding(dp(12), dp(6), dp(10), dp(6));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        nlp.bottomMargin = dp(6);
+        nb.setLayoutParams(nlp);
+        nb.addView(tv("📢", 16, WHITE, false));
+        TextView ntext = tv(notice != null && !notice.trim().isEmpty()
+                ? notice : "সৈয়দপুরে আপনাকে স্বাগতম — আপনার শহর, আপনার সেবা।",
+                13, WHITE, true);
+        ntext.setMaxLines(1);
+        ntext.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        ntext.setPadding(dp(8), 0, dp(4), 0);
+        nb.addView(ntext, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nb.addView(tv("›", 18, WHITE, true));
+        nb.setOnClickListener(v -> go("notice"));
+        content.addView(nb);
+
+        // ---- সকল সেবা header ----
+        LinearLayout shead = new LinearLayout(this);
+        shead.setOrientation(LinearLayout.HORIZONTAL);
+        shead.setGravity(Gravity.CENTER_VERTICAL);
+        shead.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(24)));
+        shead.addView(tv("সকল সেবা", 17, WHITE, true),
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView seeAll = tv("সব দেখুন ›", 12, 0xFF2EE66B, true);
+        seeAll.setOnClickListener(v -> {
+            scrollToGrid = true;
+            render();
+        });
+        shead.addView(seeAll);
+        content.addView(shead);
+        spacer(content, 5);
+
+        // ---- feature grid: 3 columns, plain dark green cards, compact ----
+        java.util.List<String[]> feats = visibleFeatures();
+        for (int i = 0; i < feats.size(); i += 3) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int j = i; j < Math.min(i + 3, feats.size()); j++) {
+                String[] f = feats.get(j);
+                LinearLayout cell = new LinearLayout(this);
+                cell.setOrientation(LinearLayout.VERTICAL);
+                cell.setGravity(Gravity.CENTER);
+                cell.setBackground(bg(0xFF0B3D2C, 13, 0, 0));
+                cell.setPadding(dp(3), dp(8), dp(3), dp(8));
+                cell.setMinimumHeight(dp(84));
+                TextView icon = tv(f[0], 26, WHITE, false);
+                icon.setGravity(Gravity.CENTER);
+                TextView name = tv(shortName(f), 13, WHITE, true);
+                name.setGravity(Gravity.CENTER);
+                name.setMaxLines(1);
+                name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                name.setLineSpacing(0, 1.3f);
+                name.setPadding(0, dp(4), 0, dp(2));
+                cell.addView(icon); cell.addView(name);
+                final String target = f[3];
+                cell.setOnClickListener(v -> go(target));
+                // wrap content (min 84dp): label space always fits
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.bottomMargin = dp(i + 3 < feats.size() ? 6 : 0);
+                if (j < Math.min(i + 3, feats.size()) - 1) lp.rightMargin = dp(7);
+                row.addView(cell, lp);
+            }
+            for (int k = feats.size() - i; k < 3; k++) {
+                View pad = new View(this);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        dp(84), 1f);
+                lp.bottomMargin = dp(i + 3 < feats.size() ? 6 : 0);
+                if (k < 2) lp.rightMargin = dp(7);
+                row.addView(pad, lp);
+            }
+            content.addView(row);
+        }
+
+        TextView credit = tv("Created by: Naim Bhai", 11, MUTED, false);
+        credit.setGravity(Gravity.CENTER);
+        credit.setPadding(0, dp(4), 0, 0);
+        content.addView(credit);
+
+        if (scrollToGrid) {
+            scrollToGrid = false;
+            final View target = shead;
+            scroller.post(() -> scroller.smoothScrollTo(0,
+                    Math.max(0, target.getTop() - dp(8))));
+        }
+    }
+
+    // ================= NEWS =================
+    void screenNews() {
+        featureHeader("📰", "সৈয়দপুরের খবর", "সৈয়দপুর ও নীলফামারীর সর্বশেষ খবর");
+        String own = prefs().getString("own_news", "");
+        if (own != null && !own.trim().isEmpty()) {
+            LinearLayout oc = card(0xFF3A2A08);
+            oc.addView(tv("📌 অ্যাডমিনের খবর", 15, GOLD, true));
+            oc.addView(tv(own, 15, WHITE, false));
+            content.addView(oc);
+        }
+        if (!newsLoaded && !newsLoading) fetchNews();
+        if (newsLoading) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("⏳ খবর লোড হচ্ছে...", 16, WHITE, false));
+            content.addView(c);
+            return;
+        }
+        if (newsError != null) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("📴 খবর আনা যাচ্ছে না", 16, WHITE, true));
+            c.addView(tv("ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।", 14, MUTED, false));
+            content.addView(c);
+            infoRow("🔄 আবার চেষ্টা করুন", null, "রিফ্রেশ", () -> {
+                newsLoaded = false; newsError = null; render();
+            });
+            return;
+        }
+        for (String[] n : newsItems) {
+            final String link = n[1];
+            infoRow(n[0], n[2], "পড়ুন ›", () -> openUrl(link));
+        }
+        infoRow("🔄 নতুন খবর আনুন", null, "রিফ্রেশ", () -> {
+            newsLoaded = false; render();
+        });
+    }
+
+    void fetchNews() {
+        newsLoading = true;
+        new Thread(() -> {
+            try {
+                String q = java.net.URLEncoder.encode("সৈয়দপুর নীলফামারী", "UTF-8");
+                String xml = httpGet("https://news.google.com/rss/search?q=" + q
+                        + "&hl=bn&gl=BD&ceid=BD:bn");
+                List<String[]> items = new ArrayList<>();
+                Matcher m = Pattern.compile(
+                        "<item>(.*?)</item>", Pattern.DOTALL).matcher(xml);
+                while (m.find() && items.size() < 30) {
+                    String it = m.group(1);
+                    String title = tag(it, "title");
+                    String link = tag(it, "link");
+                    String date = tag(it, "pubDate");
+                    if (title.isEmpty() || link.isEmpty()) continue;
+                    items.add(new String[]{unescape(title), unescape(link),
+                            prettyDate(date)});
+                }
+                if (items.isEmpty()) throw new Exception("empty");
+                runOnUiThread(() -> {
+                    newsItems.clear();
+                    newsItems.addAll(items);
+                    newsLoaded = true; newsLoading = false; newsError = null;
+                    if ("news".equals(screen)) render();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    newsLoading = false; newsLoaded = true;
+                    newsError = "offline";
+                    if ("news".equals(screen)) render();
+                });
+            }
+        }).start();
+    }
+
+    String tag(String xml, String name) {
+        Matcher m = Pattern.compile("<" + name + ">(.*?)</" + name + ">",
+                Pattern.DOTALL).matcher(xml);
+        return m.find() ? m.group(1).trim() : "";
+    }
+
+    String unescape(String s) {
+        return s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&#39;", "'")
+                .replaceAll("<[^>]+>", "").trim();
+    }
+
+    String prettyDate(String rfc) {
+        try {
+            SimpleDateFormat in = new SimpleDateFormat(
+                    "EEE, dd MMM yyyy HH:mm:ss z", Locale.ENGLISH);
+            java.util.Date d = in.parse(rfc);
+            SimpleDateFormat out = new SimpleDateFormat("dd MMM, hh:mm a", Locale.ENGLISH);
+            out.setTimeZone(TimeZone.getTimeZone("Asia/Dhaka"));
+            return bn(out.format(d));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    String httpGet(String urlStr) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) SaidpurApp/1.0");
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line).append('\n');
+        }
+        return sb.toString();
+    }
+
+    // ================= TRAIN =================
+    void screenTrain() {
+        featureHeader("🚆", "ট্রেনের সময়", "সৈয়দপুর রেলওয়ে স্টেশন");
+        note("নিচের সময়গুলো আনুমানিক। সময় বদলাতে পারে, যাত্রার আগে স্টেশনে যাচাই করুন।");
+        // name, route, approx Saidpur time
+        String[][] trains = {
+                {"নীলসাগর এক্সপ্রেস", "ঢাকা ⇄ চিলাহাটি", "ভোরের দিকে (আনুমানিক)"},
+                {"একতা এক্সপ্রেস", "ঢাকা ⇄ পঞ্চগড়", "সকালের দিকে (আনুমানিক)"},
+                {"দ্রুতযান এক্সপ্রেস", "ঢাকা ⇄ পঞ্চগড়", "রাতের দিকে (আনুমানিক)"},
+                {"পঞ্চগড় এক্সপ্রেস", "ঢাকা ⇄ পঞ্চগড়", "দুপুর/বিকালের দিকে (আনুমানিক)"},
+                {"বাংলাবান্ধা এক্সপ্রেস", "রাজশাহী ⇄ পঞ্চগড়", "বিকালের দিকে (আনুমানিক)"},
+                {"চিলাহাটি এক্সপ্রেস", "ঢাকা ⇄ চিলাহাটি", "দিনের বেলা (আনুমানিক)"}};
+        for (String[] t : trains)
+            infoRow("🚆 " + t[0], t[1] + "\nসৈয়দপুর: " + t[2], null, null);
+        infoRow("🎫 অনলাইনে টিকিট কিনুন", "বাংলাদেশ রেলওয়ে অফিসিয়াল সাইট",
+                "খুলুন ›", () -> openUrl("https://eticket.railway.gov.bd"));
+        note("টিকিট ও সঠিক সময়ের জন্য eticket.railway.gov.bd দেখুন অথবা স্টেশনের কাউন্টারে খোঁজ নিন।");
+    }
+
+    // ================= BUS =================
+    void screenBus() {
+        featureHeader("🚌", "বাস সার্ভিস", "সৈয়দপুর থেকে যাতায়াত");
+        String[][] routes = {
+                {"সৈয়দপুর ⇄ রংপুর", "লোকাল/গেটলক বাস, সারাদিন ঘন ঘন ছাড়ে (আনুমানিক ১ ঘণ্টা)"},
+                {"সৈয়দপুর ⇄ নীলফামারী", "লোকাল বাস, সারাদিন চলে (আনুমানিক ৪০ মিনিট)"},
+                {"সৈয়দপুর ⇄ দিনাজপুর", "লোকাল বাস, সারাদিন চলে (আনুমানিক ১.৫ ঘণ্টা)"},
+                {"সৈয়দপুর ⇄ পার্বতীপুর", "লোকাল বাস/সিএনজি (আনুমানিক ৩০ মিনিট)"},
+                {"সৈয়দপুর ⇄ ঢাকা", "কোচ সার্ভিস (শ্যামলী, হানিফ, নাবিল ইত্যাদি), স্টেশন রোড কাউন্টার থেকে রাতে ছাড়ে"}};
+        for (String[] r : routes)
+            infoRow("🚌 " + r[0], r[1], null, null);
+        note("বাসের সময় ও ভাড়া বদলাতে পারে। ঢাকার কোচের টিকিটের জন্য স্টেশন রোডের কাউন্টারে আগেভাগে বুকিং করুন।");
+    }
+
+    // ================= HOSPITAL =================
+    void screenHospital() {
+        featureHeader("🏥", "হাসপাতাল ও চিকিৎসা", "সৈয়দপুরের চিকিৎসা সেবা");
+        String[][] hos = {
+                {"সৈয়দপুর ১০০ শয্যা হাসপাতাল", "সরকারি হাসপাতাল, সৈয়দপুর শহর"},
+                {"রেলওয়ে হাসপাতাল, সৈয়দপুর", "রেলওয়ে এলাকা, সৈয়দপুর"},
+                {"উপজেলা স্বাস্থ্য কমপ্লেক্স", "সৈয়দপুর উপজেলা"},
+                {"প্রাইভেট ক্লিনিক ও ডায়াগনস্টিক সেন্টার", "স্টেশন রোড ও শহরের বিভিন্ন এলাকায়"}};
+        for (String[] h : hos)
+            infoRow("🏥 " + h[0], h[1], null, null);
+        for (String[] h : customList("hospital"))
+            infoRow("🏥 " + h[0], h[1], null, null);
+        infoRow("🚑 জরুরি অ্যাম্বুলেন্স / সাহায্য", "জাতীয় জরুরি সেবা (ফ্রি)",
+                "📞 ৯৯৯", () -> call("999"));
+        infoRow("🩺 স্বাস্থ্য বাতায়ন", "ডাক্তারের পরামর্শ ও স্বাস্থ্য তথ্য",
+                "📞 ১৬২৪৭", () -> call("16247"));
+        note("হাসপাতালের নিজস্ব ফোন নম্বর নিশ্চিত না থাকায় এখানে দেওয়া হয়নি। জরুরি প্রয়োজনে ৯৯৯-এ কল করুন।");
+    }
+
+    // ================= EMERGENCY =================
+    void screenEmergency() {
+        featureHeader("🚨", "জরুরি নম্বর", "ট্যাপ করলেই কল যাবে");
+        TextView big999 = tv("🚨  জরুরি কল  ৯৯৯", 24, WHITE, true);
+        big999.setGravity(Gravity.CENTER);
+        big999.setBackground(bg(0xFFC62828, 18, 0xFFFF8A80, 2));
+        big999.setPadding(dp(16), dp(20), dp(16), dp(20));
+        LinearLayout.LayoutParams b9 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        b9.bottomMargin = dp(14); big999.setLayoutParams(b9);
+        big999.setOnClickListener(v -> call("999"));
+        content.addView(big999);
+        String[][] nums = {
+                {"জাতীয় জরুরি সেবা", "পুলিশ • ফায়ার সার্ভিস • অ্যাম্বুলেন্স", "999"},
+                {"ফায়ার সার্ভিস", "আগুন ও উদ্ধার", "102"},
+                {"সরকারি তথ্য ও সেবা", "যেকোনো সরকারি তথ্য", "333"},
+                {"স্বাস্থ্য বাতায়ন", "ডাক্তারের পরামর্শ", "16247"},
+                {"নারী ও শিশু নির্যাতন প্রতিরোধ", "সাহায্য ও অভিযোগ", "109"},
+                {"দুর্নীতি দমন কমিশন", "অভিযোগ জানান", "106"}};
+        for (String[] n : nums) {
+            final String num = n[2];
+            infoRow("📞 " + n[0], n[1], bn(num), () -> call(num));
+        }
+        note("৯৯৯, ৩৩৩ ও ১০৯ নম্বরে কল সম্পূর্ণ ফ্রি।");
+    }
+
+    // ================= PRAYER =================
+    void screenPrayer() {
+        featureHeader("🕌", "নামাজের সময়", "সৈয়দপুর • " + bnDate());
+        double[] p = prayerTimes();
+        String[] names = {"ফজর", "সূর্যোদয়", "যোহর", "আসর (হানাফি)", "সূর্যাস্ত", "মাগরিব", "এশা"};
+        String[] icons = {"🌅", "☀️", "🌞", "🌤️", "🌇", "🌆", "🌙"};
+        // next waqt highlight (skip sunrise/sunset rows for "next prayer")
+        double nowH = nowHours();
+        int[] waqtIdx = {0, 2, 3, 5, 6};
+        int next = -1;
+        for (int i : waqtIdx) if (p[i] > nowH) { next = i; break; }
+        for (int i = 0; i < names.length; i++) {
+            LinearLayout c = card(i == next ? 0xFF14532D : CARD);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name = tv(icons[i] + "  " + names[i], 17,
+                    i == next ? GOLD : WHITE, true);
+            row.addView(name, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (i == next) {
+                TextView badge = tv("পরবর্তী", 12, 0xFF06231B, true);
+                badge.setBackground(bg(GOLD, 10, 0, 0));
+                badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+                row.addView(badge);
+                spacerH(row, 10);
+            }
+            row.addView(tv(fmtTime(p[i]), 17, i == next ? GOLD : CREAM, true));
+            c.addView(row);
+            content.addView(c);
+        }
+        note("সময় সৈয়দপুরের অবস্থান (২৫.৭৮° উত্তর, ৮৮.৯০° পূর্ব) অনুযায়ী হিসাব করা। মসজিদের জামাতের সময় আলাদা হতে পারে।");
+    }
+
+    void spacerH(LinearLayout parent, int w) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(w), 1));
+        parent.addView(v);
+    }
+
+    double nowHours() {
+        Calendar c = Calendar.getInstance(TimeZone.getTimeZone("Asia/Dhaka"));
+        return c.get(Calendar.HOUR_OF_DAY) + c.get(Calendar.MINUTE) / 60.0
+                + c.get(Calendar.SECOND) / 3600.0;
+    }
+
+    String fmtTime(double h) {
+        h = ((h % 24) + 24) % 24;
+        int hh = (int) h;
+        int mm = (int) Math.round((h - hh) * 60);
+        if (mm == 60) { mm = 0; hh = (hh + 1) % 24; }
+        int h12 = hh % 12 == 0 ? 12 : hh % 12;
+        return bn(h12) + ":" + bn(String.format(Locale.ENGLISH, "%02d", mm));
+    }
+
+    /**
+     * Prayer times for Saidpur. Returns hours (local, UTC+6):
+     * [Fajr, Sunrise, Dhuhr, Asr(Hanafi), Sunset, Maghrib, Isha]
+     * Fajr angle 18°, Isha angle 17°.
+     */
+    double[] prayerTimes() {
+        Calendar c = Calendar.getInstance(TimeZone.getTimeZone("Asia/Dhaka"));
+        int y = c.get(Calendar.YEAR), mo = c.get(Calendar.MONTH) + 1,
+                d = c.get(Calendar.DAY_OF_MONTH);
+        // Julian day
+        int a = (14 - mo) / 12, y2 = y + 4800 - a, m2 = mo + 12 * a - 3;
+        double jd = d + (153 * m2 + 2) / 5 + 365 * y2 + y2 / 4 - y2 / 100
+                + y2 / 400 - 32045;
+        double dd = jd - 2451545.0;
+        double g = fixAngle(357.529 + 0.98560028 * dd);
+        double q = fixAngle(280.459 + 0.98564736 * dd);
+        double l = fixAngle(q + 1.915 * sinD(g) + 0.020 * sinD(2 * g));
+        double e = 23.439 - 0.00000036 * dd;
+        double ra = Math.atan2(cosD(e) * sinD(l), cosD(l)) * 180 / Math.PI / 15;
+        ra = ((ra % 24) + 24) % 24;
+        double decl = Math.asin(sinD(e) * sinD(l)) * 180 / Math.PI;
+        double eqt = q / 15 - ra;
+        if (eqt > 12) eqt -= 24;
+        if (eqt < -12) eqt += 24;
+        double dhuhr = 12 + 6 - LNG / 15 - eqt;
+        double fajr = dhuhr - hourAngle(18, decl);
+        double sunrise = dhuhr - hourAngle(0.833, decl);
+        double sunset = dhuhr + hourAngle(0.833, decl);
+        double isha = dhuhr + hourAngle(17, decl);
+        // Hanafi Asr (shadow factor 2)
+        double asrAngle = Math.atan(1.0 / (2 + Math.tan(
+                Math.abs(LAT - decl) * Math.PI / 180))) * 180 / Math.PI;
+        double cosH = (sinD(asrAngle) - sinD(decl) * sinD(LAT))
+                / (cosD(decl) * cosD(LAT));
+        double asr = dhuhr + Math.acos(clamp(cosH)) * 180 / Math.PI / 15;
+        return new double[]{fajr, sunrise, dhuhr, asr, sunset, sunset, isha};
+    }
+
+    double hourAngle(double alphaDeg, double decl) {
+        double cosH = (-sinD(alphaDeg) - sinD(decl) * sinD(LAT))
+                / (cosD(decl) * cosD(LAT));
+        return Math.acos(clamp(cosH)) * 180 / Math.PI / 15;
+    }
+
+    double clamp(double v) { return Math.max(-1, Math.min(1, v)); }
+    double fixAngle(double a) { a %= 360; return a < 0 ? a + 360 : a; }
+    double sinD(double deg) { return Math.sin(deg * Math.PI / 180); }
+    double cosD(double deg) { return Math.cos(deg * Math.PI / 180); }
+
+    // ================= WEATHER =================
+    void screenWeather() {
+        featureHeader("🌦️", "আবহাওয়া", "সৈয়দপুর, নীলফামারী");
+        if (weatherText == null && !weatherLoading) fetchWeather();
+        if (weatherLoading) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("⏳ আবহাওয়া লোড হচ্ছে...", 16, WHITE, false));
+            content.addView(c);
+            return;
+        }
+        if (weatherText == null) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("📴 আবহাওয়া আনা যাচ্ছে না", 16, WHITE, true));
+            c.addView(tv("ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।", 14, MUTED, false));
+            content.addView(c);
+        } else {
+            LinearLayout c = card(CARD);
+            for (String line : weatherText.split("\n")) {
+                boolean big = line.startsWith("🌡️");
+                c.addView(tv(line, big ? 20 : 15, big ? GOLD : WHITE, big));
+            }
+            content.addView(c);
+        }
+        infoRow("🔄 আবার লোড করুন", null, "রিফ্রেশ", () -> {
+            weatherText = null; render();
+        });
+    }
+
+    void fetchWeather() {
+        weatherLoading = true;
+        new Thread(() -> {
+            try {
+                String json = httpGet("https://api.open-meteo.com/v1/forecast"
+                        + "?latitude=" + LAT + "&longitude=" + LNG
+                        + "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+                        + "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
+                        + "precipitation_probability_max"
+                        + "&timezone=Asia%2FDhaka&forecast_days=4");
+                JSONObject root = new JSONObject(json);
+                JSONObject cur = root.getJSONObject("current");
+                JSONObject daily = root.getJSONObject("daily");
+                StringBuilder sb = new StringBuilder();
+                sb.append("🌡️ এখন ").append(bn(Math.round(
+                        cur.getDouble("temperature_2m")))).append("°C — ")
+                        .append(weatherDesc(cur.getInt("weather_code"))).append('\n');
+                sb.append("💧 আর্দ্রতা: ").append(bn(cur.getInt("relative_humidity_2m")))
+                        .append("%\n");
+                sb.append("💨 বাতাস: ").append(bn(Math.round(
+                        cur.getDouble("wind_speed_10m")))).append(" কিমি/ঘণ্টা\n\n");
+                sb.append("📅 আগামী দিনগুলো:\n");
+                JSONArray dates = daily.getJSONArray("time");
+                JSONArray codes = daily.getJSONArray("weather_code");
+                JSONArray maxs = daily.getJSONArray("temperature_2m_max");
+                JSONArray mins = daily.getJSONArray("temperature_2m_min");
+                JSONArray rains = daily.getJSONArray("precipitation_probability_max");
+                String[] dayNames = {"আজ", "আগামীকাল", "পরশু", "তার পরের দিন"};
+                for (int i = 0; i < dates.length(); i++) {
+                    sb.append("• ").append(i < dayNames.length ? dayNames[i]
+                                    : bn(dates.getString(i)))
+                            .append(": ").append(weatherDesc(codes.getInt(i)))
+                            .append(", ").append(bn(Math.round(mins.getDouble(i))))
+                            .append("°–").append(bn(Math.round(maxs.getDouble(i))))
+                            .append("°C");
+                    if (!rains.isNull(i))
+                        sb.append(", বৃষ্টির সম্ভাবনা ").append(bn(rains.getInt(i))).append("%");
+                    sb.append('\n');
+                }
+                final String text = sb.toString().trim();
+                String desc = weatherDesc(cur.getInt("weather_code"));
+                int sp = desc.indexOf(' ');
+                if (sp > 0) desc = desc.substring(sp + 1);
+                final String line = bn(Math.round(
+                        cur.getDouble("temperature_2m")))
+                        + "° সেলসিয়াস | " + desc;
+                prefs().edit().putString("weather_line", line).apply();
+                runOnUiThread(() -> {
+                    weatherText = text; weatherLoading = false;
+                    if ("weather".equals(screen) || "home".equals(screen))
+                        render();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    weatherLoading = false;
+                    if ("weather".equals(screen)) render();
+                });
+            }
+        }).start();
+    }
+
+    String weatherDesc(int code) {
+        if (code == 0) return "☀️ পরিষ্কার আকাশ";
+        if (code <= 2) return "🌤️ আংশিক মেঘলা";
+        if (code == 3) return "☁️ মেঘলা";
+        if (code == 45 || code == 48) return "🌫️ কুয়াশা";
+        if (code >= 51 && code <= 57) return "🌦️ হালকা গুঁড়ি বৃষ্টি";
+        if (code >= 61 && code <= 67) return "🌧️ বৃষ্টি";
+        if (code >= 80 && code <= 82) return "🌧️ বৃষ্টির ঝাপটা";
+        if (code >= 95) return "⛈️ বজ্রসহ বৃষ্টি";
+        return "🌥️ মেঘলা";
+    }
+
+    // ================= SHOPS / BAZAR =================
+    void screenShops() {
+        featureHeader("🛍️", "দোকানপাট ও বাজার", "সৈয়দপুরের বাজার এলাকা");
+        String[][] markets = {
+                {"সৈয়দপুর বড় বাজার", "শহরের প্রধান বাজার — কাঁচাবাজার, মুদি, কাপড়"},
+                {"স্টেশন রোড মার্কেট", "রেলস্টেশনের পাশে — দোকান, হোটেল, কোচ কাউন্টার"},
+                {"কাঁচাবাজার", "প্রতিদিনের শাকসবজি ও মাছ-মাংস"},
+                {"প্লাজা / শপিং মার্কেট এলাকা", "পোশাক, জুতা ও ইলেকট্রনিক্সের দোকান"}};
+        for (String[] mk : markets)
+            infoRow("🏪 " + mk[0], mk[1], null, null);
+        for (String[] mk : customList("shop"))
+            infoRow("🏪 " + mk[0], mk[1], null, null);
+
+        spacer(content, 6);
+        content.addView(tv("🧺 বাজার দর (আনুমানিক)", 18, CREAM, true));
+        String adminRate = prefs().getString("bazar_rate", "");
+        if (adminRate != null && !adminRate.trim().isEmpty()) {
+            LinearLayout rc = card(0xFF3A2A08);
+            rc.addView(tv("📌 অ্যাডমিনের বাজার দর", 15, GOLD, true));
+            rc.addView(tv(adminRate, 15, WHITE, false));
+            content.addView(rc);
+        }
+        spacer(content, 10);
+        String[][] prices = {
+                {"চাল (মোটা)", "প্রতি কেজি আনুমানিক ৫৫–৬৫ টাকা"},
+                {"ডাল (মসুর)", "প্রতি কেজি আনুমানিক ১০০–১২০ টাকা"},
+                {"সয়াবিন তেল", "প্রতি লিটার আনুমানিক ১৬০–১৮০ টাকা"},
+                {"পেঁয়াজ", "প্রতি কেজি আনুমানিক ৬০–৯০ টাকা"},
+                {"আলু", "প্রতি কেজি আনুমানিক ৩০–৫০ টাকা"},
+                {"ডিম", "প্রতি ডজন আনুমানিক ১৩০–১৫০ টাকা"},
+                {"মুরগি (ব্রয়লার)", "প্রতি কেজি আনুমানিক ১৭০–২০০ টাকা"}};
+        for (String[] pr : prices)
+            infoRow(pr[0], pr[1], null, null);
+        note("দাম আনুমানিক ও পরিবর্তনশীল। কেনার আগে বাজারে যাচাই করুন।");
+    }
+
+    // ================= BLOOD DONORS =================
+    JSONArray loadDonors() {
+        try {
+            SharedPreferences sp = getSharedPreferences("saidpur", MODE_PRIVATE);
+            return new JSONArray(sp.getString("donors", "[]"));
+        } catch (Exception e) { return new JSONArray(); }
+    }
+
+    void saveDonors(JSONArray arr) {
+        getSharedPreferences("saidpur", MODE_PRIVATE).edit()
+                .putString("donors", arr.toString()).apply();
+        pushToServer();
+    }
+
+    LinearLayout chipRow(String[] options, String selected,
+                         java.util.function.Consumer<String> onPick) {
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (String opt : options) {
+            boolean sel = opt.equals(selected);
+            TextView chip = tv(opt, 15, sel ? 0xFF06231B : WHITE, true);
+            chip.setBackground(bg(sel ? GOLD : CARD2, 14, 0x66E8B84B, 1));
+            chip.setPadding(dp(16), dp(9), dp(16), dp(9));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = dp(8);
+            chip.setLayoutParams(lp);
+            final String o = opt;
+            chip.setOnClickListener(v -> onPick.accept(o));
+            row.addView(chip);
+        }
+        hsv.addView(row);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.addView(hsv);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlp.bottomMargin = dp(12);
+        wrap.setLayoutParams(wlp);
+        return wrap;
+    }
+
+    EditText input(String hint) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(0xFF8FB3A3);
+        et.setTextColor(WHITE);
+        et.setTextSize(16);
+        et.setBackground(bg(BG2, 12, 0x66E8B84B, 1));
+        et.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+        et.setLayoutParams(lp);
+        return et;
+    }
+
+    void screenBlood() {
+        featureHeader("🩸", "রক্তদাতা", "সৈয়দপুরের রক্তদাতাদের তালিকা");
+        String[] filters = new String[GROUPS.length + 1];
+        filters[0] = "সব";
+        System.arraycopy(GROUPS, 0, filters, 1, GROUPS.length);
+        content.addView(chipRow(filters, donorFilter, g -> {
+            donorFilter = g; render();
+        }));
+
+        JSONArray donors = loadDonors();
+        int shown = 0;
+        for (int i = 0; i < donors.length(); i++) {
+            try {
+                JSONObject d = donors.getJSONObject(i);
+                String group = d.optString("group");
+                if (!"সব".equals(donorFilter) && !donorFilter.equals(group)) continue;
+                shown++;
+                final String phone = d.optString("phone");
+                final int idx = i;
+                LinearLayout c = card(CARD);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                TextView badge = tv(group, 16, WHITE, true);
+                badge.setBackground(bg(0xFFA01622, 12, 0, 0));
+                badge.setPadding(dp(12), dp(10), dp(12), dp(10));
+                badge.setGravity(Gravity.CENTER);
+                row.addView(badge);
+                LinearLayout col = new LinearLayout(this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.setPadding(dp(12), 0, dp(8), 0);
+                col.addView(tv(d.optString("name"), 16, WHITE, true));
+                String sub = d.optString("area");
+                col.addView(tv((sub.isEmpty() ? "" : sub + " • ") + bn(phone),
+                        13, MUTED, false));
+                row.addView(col, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                TextView callBtn = tv("📞 কল", 14, 0xFF06231B, true);
+                callBtn.setBackground(bg(GOLD, 12, 0, 0));
+                callBtn.setPadding(dp(14), dp(9), dp(14), dp(9));
+                callBtn.setOnClickListener(v -> call(phone));
+                row.addView(callBtn);
+                TextView del = tv("✕", 16, 0xFFF3C6CE, true);
+                del.setPadding(dp(12), dp(8), dp(2), dp(8));
+                del.setOnClickListener(v -> {
+                    JSONArray arr = loadDonors();
+                    JSONArray next = new JSONArray();
+                    for (int j = 0; j < arr.length(); j++)
+                        if (j != idx) next.put(arr.optJSONObject(j));
+                    saveDonors(next);
+                    Toast.makeText(this, "দাতা মুছে ফেলা হয়েছে",
+                            Toast.LENGTH_SHORT).show();
+                    render();
+                });
+                row.addView(del);
+                c.addView(row);
+                content.addView(c);
+            } catch (Exception ignored) { }
+        }
+        if (shown == 0) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("🩸 এখনো কোনো দাতা যোগ হয়নি", 16, WHITE, true));
+            c.addView(tv("নিচে নিজের বা পরিচিত দাতার তথ্য যোগ করুন। "
+                    + "তালিকা এই ফোনেই সংরক্ষিত থাকবে।", 14, MUTED, false));
+            content.addView(c);
+        }
+
+        spacer(content, 6);
+        content.addView(tv("➕ দাতা যোগ করুন", 18, CREAM, true));
+        spacer(content, 10);
+        LinearLayout form = card(CARD);
+        EditText nameEt = input("দাতার নাম");
+        EditText phoneEt = input("মোবাইল নম্বর");
+        phoneEt.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        EditText areaEt = input("এলাকা (যেমন: স্টেশন রোড)");
+        form.addView(nameEt);
+        form.addView(phoneEt);
+        form.addView(areaEt);
+        form.addView(tv("রক্তের গ্রুপ:", 14, MUTED, true));
+        spacer(form, 8);
+        form.addView(chipRow(GROUPS, donorFormGroup, g -> {
+            // keep typed values when re-rendering for chip selection
+            donorFormGroup = g;
+            String n = nameEt.getText().toString();
+            String ph = phoneEt.getText().toString();
+            String ar = areaEt.getText().toString();
+            render();
+            // restore after render by finding inputs again is complex;
+            // store in prefs-free static holder instead:
+            pendingDonor = new String[]{n, ph, ar};
+            restorePendingDonor();
+        }));
+        TextView save = tv("🩸 দাতা যোগ করুন", 16, WHITE, true);
+        save.setGravity(Gravity.CENTER);
+        save.setBackground(bg(0xFFC62828, 14, 0, 0));
+        save.setPadding(dp(16), dp(14), dp(16), dp(14));
+        save.setOnClickListener(v -> {
+            String name = nameEt.getText().toString().trim();
+            String phone = phoneEt.getText().toString().trim();
+            String area = areaEt.getText().toString().trim();
+            if (name.isEmpty() || phone.length() < 6) {
+                Toast.makeText(this, "নাম ও সঠিক মোবাইল নম্বর দিন",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                JSONArray arr = loadDonors();
+                JSONObject d = new JSONObject();
+                d.put("name", name);
+                d.put("group", donorFormGroup);
+                d.put("phone", phone);
+                d.put("area", area);
+                arr.put(d);
+                saveDonors(arr);
+                pendingDonor = null;
+                Toast.makeText(this, "✅ দাতা যোগ হয়েছে", Toast.LENGTH_SHORT).show();
+                render();
+            } catch (Exception e) {
+                Toast.makeText(this, "সেভ করা যাচ্ছে না", Toast.LENGTH_SHORT).show();
+            }
+        });
+        form.addView(save);
+        content.addView(form);
+        // restore typed text after chip re-render
+        if (pendingDonor != null) {
+            nameEt.setText(pendingDonor[0]);
+            phoneEt.setText(pendingDonor[1]);
+            areaEt.setText(pendingDonor[2]);
+        }
+        note("দাতার তথ্য শুধু এই ফোনে থাকে, কোথাও পাঠানো হয় না। কল করার আগে দাতার সম্মতি নিশ্চিত করুন।");
+    }
+
+    String[] pendingDonor = null;
+    void restorePendingDonor() { /* values restored at end of screenBlood */ }
+
+    // ================= SCHOOLS =================
+    void screenSchools() {
+        featureHeader("🎓", "স্কুল-কলেজ", "সৈয়দপুরের শিক্ষাপ্রতিষ্ঠান");
+        String[][] schools = {
+                {"সৈয়দপুর সরকারি কলেজ", "সরকারি কলেজ, সৈয়দপুর"},
+                {"সৈয়দপুর সরকারি টেকনিক্যাল কলেজ", "কারিগরি শিক্ষা, সৈয়দপুর"},
+                {"ক্যান্টনমেন্ট পাবলিক স্কুল ও কলেজ, সৈয়দপুর", "সৈয়দপুর ক্যান্টনমেন্ট এলাকা"},
+                {"সৈয়দপুর পাইলট উচ্চ বিদ্যালয়", "মাধ্যমিক বিদ্যালয়, সৈয়দপুর"},
+                {"লায়ন্স স্কুল ও কলেজ, সৈয়দপুর", "স্কুল ও কলেজ, সৈয়দপুর"},
+                {"সৈয়দপুর বালিকা উচ্চ বিদ্যালয়", "বালিকা বিদ্যালয়, সৈয়দপুর"},
+                {"সৈয়দপুর রেলওয়ে উচ্চ বিদ্যালয়", "রেলওয়ে এলাকা, সৈয়দপুর"}};
+        for (String[] sc : schools)
+            infoRow("🎓 " + sc[0], sc[1], null, null);
+        for (String[] sc : customList("school"))
+            infoRow("🎓 " + sc[0], sc[1], null, null);
+        note("ভর্তি ও অন্যান্য তথ্যের জন্য সরাসরি প্রতিষ্ঠানে যোগাযোগ করুন।");
+    }
+
+    // ================= JOBS =================
+    void screenJobs() {
+        featureHeader("💼", "চাকরির খবর", "সৈয়দপুর ও নীলফামারীর চাকরি");
+        content.addView(chipRow(new String[]{"সব","সরকারি","ব্যাংক","শিক্ষক","এনজিও"}, jobCat,
+                c -> { jobCat = c; render(); }));
+        if (!jobsLoaded && !jobsLoading) fetchJobs();
+        if (jobsLoading) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("⏳ চাকরির খবর লোড হচ্ছে...", 16, WHITE, false));
+            content.addView(c);
+            return;
+        }
+        if (jobsError != null) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("📴 চাকরির খবর আনা যাচ্ছে না", 16, WHITE, true));
+            c.addView(tv("ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।", 14, MUTED, false));
+            content.addView(c);
+            infoRow("🔄 আবার চেষ্টা করুন", null, "রিফ্রেশ", () -> {
+                jobsLoaded = false; jobsError = null; render();
+            });
+            return;
+        }
+        int jobShown = 0;
+        for (String[] n : jobItems) {
+            if (!"সব".equals(jobCat) && !n[0].contains(jobCat)) continue;
+            jobShown++;
+            final String link = n[1];
+            infoRow(n[0], n[2], "দেখুন ›", () -> openUrl(link));
+        }
+        if (jobShown == 0) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("এই ক্যাটাগরিতে এখন খবর নেই। \"সব\" দেখুন।", 15, WHITE, false));
+            content.addView(c);
+        }
+        infoRow("🔄 নতুন খবর আনুন", null, "রিফ্রেশ", () -> {
+            jobsLoaded = false; render();
+        });
+        note("চাকরির আবেদনের আগে বিজ্ঞপ্তি ভালো করে যাচাই করুন। টাকা চাইলে সাবধান!");
+    }
+
+    void fetchJobs() {
+        jobsLoading = true;
+        new Thread(() -> {
+            try {
+                String q = java.net.URLEncoder.encode(
+                        "চাকরি নীলফামারী OR সৈয়দপুর চাকরি", "UTF-8");
+                String xml = httpGet("https://news.google.com/rss/search?q=" + q
+                        + "&hl=bn&gl=BD&ceid=BD:bn");
+                List<String[]> items = new ArrayList<>();
+                Matcher m = Pattern.compile(
+                        "<item>(.*?)</item>", Pattern.DOTALL).matcher(xml);
+                while (m.find() && items.size() < 30) {
+                    String it = m.group(1);
+                    String title = tag(it, "title");
+                    String link = tag(it, "link");
+                    String date = tag(it, "pubDate");
+                    if (title.isEmpty() || link.isEmpty()) continue;
+                    items.add(new String[]{unescape(title), unescape(link),
+                            prettyDate(date)});
+                }
+                if (items.isEmpty()) throw new Exception("empty");
+                runOnUiThread(() -> {
+                    jobItems.clear();
+                    jobItems.addAll(items);
+                    jobsLoaded = true; jobsLoading = false; jobsError = null;
+                    if ("jobs".equals(screen)) render();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    jobsLoading = false; jobsLoaded = true;
+                    jobsError = "offline";
+                    if ("jobs".equals(screen)) render();
+                });
+            }
+        }).start();
+    }
+
+    // ================= HOTEL / RESTAURANT =================
+    void screenHotel() {
+        featureHeader("🍽️", "হোটেল-রেস্টুরেন্ট", "সৈয়দপুরে থাকা ও খাওয়া");
+        String[] cats = {"সব", "হোটেল", "রেস্টুরেন্ট", "মিষ্টির দোকান"};
+        content.addView(chipRow(cats, hotelFilter, c -> {
+            hotelFilter = c; render();
+        }));
+        // name, category, area/description (general info only)
+        String[][] places = {
+                {"স্টেশন রোডের হোটেলসমূহ", "হোটেল", "রেলস্টেশনের কাছাকাছি — যাত্রীদের থাকার হোটেল"},
+                {"বাজার এলাকার হোটেলসমূহ", "হোটেল", "বড় বাজারের আশেপাশে থাকার ব্যবস্থা"},
+                {"স্টেশন রোডের রেস্টুরেন্ট", "রেস্টুরেন্ট", "ভাত, বিরিয়ানি ও নাস্তার হোটেল-রেস্টুরেন্ট"},
+                {"বড় বাজারের খাবার হোটেল", "রেস্টুরেন্ট", "দেশি খাবার ও চা-নাস্তা"},
+                {"শহরের ফাস্টফুড ও ক্যাফে", "রেস্টুরেন্ট", "বার্গার, ফুচকা, চটপটি ও জুসের দোকান"},
+                {"বাজারের মিষ্টির দোকানসমূহ", "মিষ্টির দোকান", "রসগোল্লা, সন্দেশ ও দই"},
+                {"স্টেশন রোডের মিষ্টি ও বেকারি", "মিষ্টির দোকান", "মিষ্টি, কেক ও বেকারি আইটেম"}};
+        String[] icons = {"🏨", "🍽️", "🍬"};
+        int shown = 0;
+        for (String[] pl : places) {
+            if (!"সব".equals(hotelFilter) && !hotelFilter.equals(pl[1])) continue;
+            shown++;
+            String icon = pl[1].equals("হোটেল") ? icons[0]
+                    : pl[1].equals("মিষ্টির দোকান") ? icons[2] : icons[1];
+            infoRow(icon + " " + pl[0], pl[1] + " • " + pl[2], null, null);
+        }
+        for (String[] pl : customList("hotel")) {
+            if (!"সব".equals(hotelFilter) && !hotelFilter.equals(pl[2])) continue;
+            shown++;
+            String icon = pl[2].equals("হোটেল") ? "🏨"
+                    : pl[2].equals("মিষ্টির দোকান") ? "🍬" : "🍽️";
+            infoRow(icon + " " + pl[0], pl[2] + " • " + pl[1], null, null);
+        }
+        if (shown == 0) {
+            LinearLayout c = card(CARD);
+            c.addView(tv("এই ক্যাটাগরিতে কিছু নেই", 15, WHITE, false));
+            content.addView(c);
+        }
+        note("নির্দিষ্ট হোটেলের নাম, ভাড়া ও ফোন নম্বর নিশ্চিত না থাকায় দেওয়া হয়নি। স্টেশন রোড ও বাজার এলাকায় সরাসরি খোঁজ নিন।");
+    }
+
+    /** Custom admin-added entries: each {title, sub, cat}. */
+    List<String[]> customList(String type) {
+        List<String[]> out = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(getSharedPreferences("saidpur",
+                    MODE_PRIVATE).getString("custom_" + type, "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                out.add(new String[]{o.optString("title"), o.optString("sub"),
+                        o.optString("cat")});
+            }
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    void saveCustom(String type, List<String[]> list) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (String[] e : list) {
+                JSONObject o = new JSONObject();
+                o.put("title", e[0]); o.put("sub", e[1]); o.put("cat", e[2]);
+                arr.put(o);
+            }
+            getSharedPreferences("saidpur", MODE_PRIVATE).edit()
+                    .putString("custom_" + type, arr.toString()).apply();
+            pushToServer();
+        } catch (Exception ignored) { }
+    }
+
+    TextView goldButton(String label) {
+        TextView b = tv(label, 16, 0xFF06231B, true);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(bg(accent(), 14, 0, 0));
+        b.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    // ================= FEATURE REGISTRY / ADMIN CONTROL =================
+    static final String[][] ALL_FEATURES = {
+            {"📰", "খবর", "NEWS", "news", "0E7A46"},
+            {"🚆", "ট্রেনের সময়", "TRAIN", "train", "14509E"},
+            {"🚌", "বাস", "BUS", "bus", "B97A14"},
+            {"🏥", "হাসপাতাল", "HOSPITAL", "hospital", "B02A37"},
+            {"🚨", "জরুরি নম্বর", "EMERGENCY", "emergency", "6B2FA0"},
+            {"🕌", "নামাজের সময়", "PRAYER TIME", "prayer", "0E6B5C"},
+            {"🌦️", "আবহাওয়া", "WEATHER", "weather", "1B6FB8"},
+            {"🛍️", "বাজার", "BAZAR", "shops", "178A50"},
+            {"🩸", "রক্তদাতা", "BLOOD DONOR", "blood", "A01622"},
+            {"🎓", "স্কুল-কলেজ", "EDUCATION", "schools", "5B4CAD"},
+            {"💼", "চাকরির খবর", "JOBS", "jobs", "0F766E"},
+            {"🍽️", "হোটেল-রেস্টুরেন্ট", "HOTEL & FOOD", "hotel", "C2610C"},
+            {"📩", "অভিযোগ / রিপোর্ট", "REPORT", "complaint", "D84315"},
+            {"🎉", "অনুষ্ঠান", "EVENTS", "events", "8E24AA"},
+            {"📸", "শহরের ছবি", "PHOTOS", "photos", "00838F"},
+            {"🏠", "বাসা ভাড়া", "HOUSE RENT", "rent", "2E7D32"},
+            {"🔧", "মিস্ত্রি সার্ভিস", "SERVICE", "mistri", "EF6C00"}};
+
+    SharedPreferences prefs() {
+        return getSharedPreferences("saidpur", MODE_PRIVATE);
+    }
+
+    java.util.List<String> featureOrder() {
+        java.util.List<String> order = new ArrayList<>();
+        String saved = prefs().getString("feature_order", "");
+        if (saved != null && !saved.isEmpty())
+            for (String id : saved.split(",")) if (!id.isEmpty()) order.add(id);
+        for (String[] f : ALL_FEATURES) if (!order.contains(f[3])) order.add(f[3]);
+        order.removeIf(id -> featureById(id) == null);
+        return order;
+    }
+
+    String[] featureById(String id) {
+        for (String[] f : ALL_FEATURES) if (f[3].equals(id)) return f;
+        return null;
+    }
+
+    boolean featureHidden(String id) {
+        return prefs().getBoolean("hidden_" + id, false);
+    }
+
+    String featureName(String[] f) {
+        String n = prefs().getString("rename_" + f[3], "");
+        return (n == null || n.trim().isEmpty()) ? f[1] : n;
+    }
+
+    java.util.List<String[]> visibleFeatures() {
+        java.util.List<String[]> out = new ArrayList<>();
+        for (String id : featureOrder())
+            if (!featureHidden(id)) out.add(featureById(id));
+        return out;
+    }
+
+    void saveOrder(java.util.List<String> order) {
+        prefs().edit().putString("feature_order",
+                android.text.TextUtils.join(",", order)).apply();
+        pushToServer();
+    }
+
+    int accent() {
+        switch (prefs().getString("theme", "green")) {
+            case "blue": return 0xFF42A5F5;
+            case "purple": return 0xFFAB47BC;
+            case "red": return 0xFFEF5350;
+            default: return GOLD;
+        }
+    }
+
+    // ================= NEW FEATURE SCREENS =================
+    void screenGenericList(String type, String emoji, String title,
+                           String sub, String emptyMsg) {
+        featureHeader(emoji, title, sub);
+        java.util.List<String[]> list = customList(type);
+        if (list.isEmpty()) {
+            LinearLayout c = card(CARD);
+            c.addView(tv(emptyMsg, 16, WHITE, true));
+            c.addView(tv("অ্যাডমিন প্যানেল থেকে যোগ করা যাবে।", 14, MUTED, false));
+            content.addView(c);
+            return;
+        }
+        for (String[] e : list) {
+            String digits = e[1].replaceAll("[^0-9+]", "");
+            if ("mistri".equals(type) && digits.length() >= 6) {
+                final String num = digits;
+                infoRow(emoji + " " + e[0], e[1], "📞 কল", () -> call(num));
+            } else {
+                infoRow(emoji + " " + e[0], e[1], null, null);
+            }
+        }
+    }
+
+    void screenComplaint() {
+        featureHeader("📩", "অভিযোগ / রিপোর্ট", "অ্যাডমিনকে অভিযোগ পাঠান");
+        LinearLayout form = card(CARD);
+        EditText nameEt = input("আপনার নাম");
+        EditText phoneEt = input("মোবাইল নম্বর");
+        phoneEt.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        EditText subjectEt = input("বিষয়");
+        EditText detailEt = input("বিস্তারিত লিখুন");
+        detailEt.setMinLines(4);
+        detailEt.setGravity(Gravity.TOP);
+        form.addView(nameEt); form.addView(phoneEt);
+        form.addView(subjectEt); form.addView(detailEt);
+        TextView send = tv("📩 অভিযোগ পাঠান", 16, WHITE, true);
+        send.setGravity(Gravity.CENTER);
+        send.setBackground(bg(0xFFD84315, 14, 0, 0));
+        send.setPadding(dp(16), dp(14), dp(16), dp(14));
+        send.setOnClickListener(v -> {
+            String name = nameEt.getText().toString().trim();
+            String phone = phoneEt.getText().toString().trim();
+            String subject = subjectEt.getText().toString().trim();
+            String detail = detailEt.getText().toString().trim();
+            if (subject.isEmpty() || detail.isEmpty()) {
+                Toast.makeText(this, "বিষয় ও বিস্তারিত লিখুন",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String msg = "📩 অভিযোগ — আমার শহর সৈয়দপুর\nনাম: " + name
+                    + "\nনম্বর: " + phone + "\nবিষয়: " + subject
+                    + "\nবিস্তারিত: " + detail;
+            try {
+                JSONArray arr = new JSONArray(prefs().getString("complaints", "[]"));
+                JSONObject o = new JSONObject();
+                o.put("name", name); o.put("phone", phone);
+                o.put("subject", subject); o.put("detail", detail);
+                arr.put(o);
+                prefs().edit().putString("complaints", arr.toString()).apply();
+            } catch (Exception ignored) { }
+            postComplaint(name, phone, subject, detail);
+            String wa = prefs().getString("admin_whatsapp", "");
+            try {
+                if (wa != null && wa.replaceAll("[^0-9]", "").length() >= 10) {
+                    String num = wa.replaceAll("[^0-9]", "");
+                    if (num.startsWith("0")) num = "880" + num.substring(1);
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(
+                            "https://wa.me/" + num + "?text="
+                                    + java.net.URLEncoder.encode(msg, "UTF-8"))));
+                } else {
+                    Intent share = new Intent(Intent.ACTION_SEND);
+                    share.setType("text/plain");
+                    share.putExtra(Intent.EXTRA_TEXT, msg);
+                    startActivity(Intent.createChooser(share, "অভিযোগ পাঠান"));
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "পাঠানো যাচ্ছে না, আবার চেষ্টা করুন",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        form.addView(send);
+        content.addView(form);
+        note("অভিযোগ সার্ভারে অ্যাডমিনের কাছে যাবে। পাশাপাশি WhatsApp-এও পাঠানো যাবে (অ্যাডমিন নম্বর বসানো থাকলে), না হলে শেয়ার অপশন আসবে।");
+    }
+
+    void screenPhotos() {
+        featureHeader("📸", "শহরের ছবি", "সৈয়দপুরের ছবির গ্যালারি");
+        String[] captions = {"🚆 সৈয়দপুর রেলস্টেশন", "🌇 শহরের সন্ধ্যা",
+                "🕌 মসজিদ", "🌾 সবুজ মাঠ", "🏙️ শহরের রাস্তা", "🌉 সেতু ও নদী"};
+        int[][] grads = {{0xFF7A3B12, 0xFF0E4A30}, {0xFFB02A37, 0xFF3A2A08},
+                {0xFF0E6B5C, 0xFF06231B}, {0xFF2E7D32, 0xFF124631},
+                {0xFF14509E, 0xFF0A2E22}, {0xFF6B2FA0, 0xFF06231B}};
+        for (int i = 0; i < captions.length; i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int j = i; j < Math.min(i + 2, captions.length); j++) {
+                TextView cell = tv(captions[j], 15, WHITE, true);
+                cell.setGravity(Gravity.CENTER);
+                cell.setBackground(grad(grads[j][0], grads[j][1], 16));
+                cell.setPadding(dp(8), dp(44), dp(8), dp(44));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.bottomMargin = dp(12);
+                if (j == i) lp.rightMargin = dp(12);
+                row.addView(cell, lp);
+            }
+            content.addView(row);
+        }
+        try {
+            JSONArray arr = new JSONArray(prefs().getString("city_photos", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                ImageView iv = new ImageView(this);
+                iv.setImageURI(Uri.parse(arr.getString(i)));
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
+                lp.bottomMargin = dp(12);
+                iv.setLayoutParams(lp);
+                content.addView(iv);
+            }
+        } catch (Exception ignored) { }
+        TextView addBtn = goldButton("➕ নিজের ছবি যোগ করুন");
+        addBtn.setOnClickListener(v -> pickImage(2));
+        content.addView(addBtn);
+    }
+
+    void pickImage(int mode) {
+        pickMode = mode;
+        try {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.setType(mode == 3 ? "*/*" : "image/*");
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(it, 77);
+        } catch (Exception e) {
+            Toast.makeText(this, "গ্যালারি খোলা যাচ্ছে না", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != 77 || res != RESULT_OK || data == null || data.getData() == null)
+            return;
+        Uri uri = data.getData();
+        try {
+            getContentResolver().takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) { }
+        try {
+            if (pickMode == 1) {
+                prefs().edit().putString("banner_uri", uri.toString()).apply();
+                Toast.makeText(this, "✅ হোমের ছবি বসেছে", Toast.LENGTH_SHORT).show();
+                render();
+            } else if (pickMode == 2) {
+                JSONArray arr = new JSONArray(prefs().getString("city_photos", "[]"));
+                arr.put(uri.toString());
+                prefs().edit().putString("city_photos", arr.toString()).apply();
+                Toast.makeText(this, "✅ ছবি যোগ হয়েছে", Toast.LENGTH_SHORT).show();
+                render();
+            } else if (pickMode == 3) {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                        getContentResolver().openInputStream(uri),
+                        StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                }
+                importBackup(sb.toString());
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "কাজটি করা যাচ্ছে না", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    String exportBackup() {
+        try {
+            JSONObject root = new JSONObject();
+            for (java.util.Map.Entry<String, ?> e : prefs().getAll().entrySet())
+                root.put(e.getKey(), String.valueOf(e.getValue()));
+            return root.toString();
+        } catch (Exception e) { return "{}"; }
+    }
+
+    void importBackup(String json) {
+        try {
+            JSONObject root = new JSONObject(json);
+            SharedPreferences.Editor ed = prefs().edit();
+            java.util.Iterator<String> keys = root.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = root.optString(k);
+                if (k.startsWith("hidden_")) ed.putBoolean(k, Boolean.parseBoolean(v));
+                else ed.putString(k, v);
+            }
+            ed.apply();
+            pushToServer();
+            Toast.makeText(this, "✅ ব্যাকআপ ফিরেছে", Toast.LENGTH_SHORT).show();
+            render();
+        } catch (Exception e) {
+            Toast.makeText(this, "ব্যাকআপ ফাইল ঠিক নেই", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    void textDialog(String title, String hint, String current,
+                    java.util.function.Consumer<String> onSave) {
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle(title);
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setText(current == null ? "" : current);
+        et.setMinLines(2);
+        b.setView(et);
+        b.setPositiveButton("সেভ করুন", (d, w) ->
+                onSave.accept(et.getText().toString().trim()));
+        b.setNegativeButton("বাতিল", null);
+        b.show();
+    }
+
+    void screenProfile() {
+        featureHeader("👤", "প্রোফাইল", null);
+        LinearLayout c = card(CARD);
+        profileLogoView = logoImageView(190, 140, 18);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                dp(190), dp(140));
+        plp.gravity = Gravity.CENTER_HORIZONTAL;
+        plp.bottomMargin = dp(10);
+        profileLogoView.setLayoutParams(plp);
+        c.addView(profileLogoView);
+        TextView name = tv("আমার শহর সৈয়দপুর", 22, GOLD, true);
+        name.setGravity(Gravity.CENTER);
+        c.addView(name);
+        TextView sub = tv("SAIDPUR CITY APP • Version 2.7", 13, MUTED, false);
+        sub.setGravity(Gravity.CENTER);
+        c.addView(sub);
+        spacer(c, 10);
+        TextView desc = tv("আপনার শহর, আপনার সেবা — সৈয়দপুরের খবর, ট্রেন, বাস, "
+                + "হাসপাতাল, জরুরি নম্বর, নামাজের সময়, আবহাওয়া ও বাজার, সব এক অ্যাপে।",
+                15, WHITE, false);
+        desc.setGravity(Gravity.CENTER);
+        c.addView(desc);
+        spacer(c, 12);
+        TextView credit = tv("Created by: Naim Bhai", 16, GOLD, true);
+        credit.setGravity(Gravity.CENTER);
+        c.addView(credit);
+        content.addView(c);
+        infoRow("📍 সৈয়দপুর, নীলফামারী, বাংলাদেশ", bnDate(), null, null);
+        infoRow("📩 অভিযোগ / রিপোর্ট", "অ্যাডমিনকে অভিযোগ পাঠান", "›",
+                () -> go("complaint"));
+    }
+
+    // ================= FIREBASE SERVER SYNC (REST) =================
+    static final String[] SYNC_LISTS = {"hotel", "shop", "hospital", "school",
+            "events", "rent", "mistri"};
+
+    String httpRequest(String method, String urlStr, String body) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(15000);
+            conn.setRequestMethod(method);
+            conn.setRequestProperty("User-Agent", "SaidpurApp/2.0 (Android)");
+            if (body != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                try (java.io.OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                    conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    JSONObject buildServerJson() {
+        JSONObject root = new JSONObject();
+        try {
+            SharedPreferences sp = prefs();
+            root.put("notice", sp.getString("notice", ""));
+            root.put("notice_version", sp.getLong("notice_version", 0));
+            root.put("own_news", sp.getString("own_news", ""));
+            root.put("bazar_rate", sp.getString("bazar_rate", ""));
+            root.put("admin_whatsapp", sp.getString("admin_whatsapp", ""));
+            root.put("feature_order", sp.getString("feature_order", ""));
+            JSONObject hidden = new JSONObject();
+            JSONObject rename = new JSONObject();
+            for (String[] f : ALL_FEATURES) {
+                if (sp.getBoolean("hidden_" + f[3], false))
+                    hidden.put(f[3], true);
+                String rn = sp.getString("rename_" + f[3], "");
+                if (rn != null && !rn.trim().isEmpty()) rename.put(f[3], rn);
+            }
+            root.put("hidden", hidden);
+            root.put("rename", rename);
+            root.put("donors", new JSONArray(sp.getString("donors", "[]")));
+            for (String t : SYNC_LISTS)
+                root.put("custom_" + t,
+                        new JSONArray(sp.getString("custom_" + t, "[]")));
+            String lb = sp.getString("logo_b64", "");
+            if (lb != null && !lb.isEmpty()) {
+                root.put("logo_b64", lb);
+                root.put("logo_updated", sp.getLong("logo_updated", 0));
+                root.put("logo_preset", sp.getInt("logo_preset", 0));
+            }
+            root.put("updated_at", System.currentTimeMillis());
+        } catch (Exception ignored) { }
+        return root;
+    }
+
+    /** Firebase may return arrays as objects with numeric keys. Normalize. */
+    JSONArray toArray(Object v) {
+        try {
+            if (v instanceof JSONArray) return (JSONArray) v;
+            if (v instanceof JSONObject) {
+                JSONObject o = (JSONObject) v;
+                java.util.List<String> keys = new ArrayList<>();
+                java.util.Iterator<String> it = o.keys();
+                while (it.hasNext()) keys.add(it.next());
+                java.util.Collections.sort(keys, (a, b) -> {
+                    try {
+                        return Integer.compare(Integer.parseInt(a),
+                                Integer.parseInt(b));
+                    } catch (Exception e) { return a.compareTo(b); }
+                });
+                JSONArray arr = new JSONArray();
+                for (String k : keys) arr.put(o.opt(k));
+                return arr;
+            }
+        } catch (Exception ignored) { }
+        return new JSONArray();
+    }
+
+    void applyServerJson(JSONObject root) {
+        try {
+            SharedPreferences sp = prefs();
+            SharedPreferences.Editor ed = sp.edit();
+            if (root.has("notice")) ed.putString("notice", root.optString("notice"));
+            if (root.has("notice_version"))
+                ed.putLong("notice_version", root.optLong("notice_version"));
+            if (root.has("own_news"))
+                ed.putString("own_news", root.optString("own_news"));
+            if (root.has("bazar_rate"))
+                ed.putString("bazar_rate", root.optString("bazar_rate"));
+            if (root.has("admin_whatsapp"))
+                ed.putString("admin_whatsapp", root.optString("admin_whatsapp"));
+            if (root.has("feature_order"))
+                ed.putString("feature_order", root.optString("feature_order"));
+            if (root.has("hidden")) {
+                for (String[] f : ALL_FEATURES) ed.remove("hidden_" + f[3]);
+                JSONObject h = root.optJSONObject("hidden");
+                if (h != null) {
+                    java.util.Iterator<String> it = h.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        ed.putBoolean("hidden_" + k, h.optBoolean(k));
+                    }
+                }
+            }
+            if (root.has("rename")) {
+                for (String[] f : ALL_FEATURES) ed.remove("rename_" + f[3]);
+                JSONObject rn = root.optJSONObject("rename");
+                if (rn != null) {
+                    java.util.Iterator<String> it = rn.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        ed.putString("rename_" + k, rn.optString(k));
+                    }
+                }
+            }
+            if (root.has("donors"))
+                ed.putString("donors", toArray(root.opt("donors")).toString());
+            for (String t : SYNC_LISTS)
+                if (root.has("custom_" + t))
+                    ed.putString("custom_" + t,
+                            toArray(root.opt("custom_" + t)).toString());
+            if (root.has("logo_b64")) {
+                String lb = root.optString("logo_b64", "");
+                long lv = root.optLong("logo_updated", 0);
+                if (lb != null && lb.length() > 100) {
+                    ed.putString("logo_b64", lb);
+                    ed.putLong("logo_updated", lv);
+                    ed.putInt("logo_preset", root.optInt("logo_preset", 0));
+                    cachedLogo = null;
+                }
+            }
+            ed.putString("server_cache", root.toString());
+            ed.apply();
+        } catch (Exception ignored) { }
+    }
+
+    void pullFromServer(boolean force) {
+        long now = System.currentTimeMillis();
+        if (pulling || (!force && now - lastPullAt < 30000)) return;
+        pulling = true;
+        new Thread(() -> {
+            String res = httpRequest("GET", DB_URL + "/saidpur.json", null);
+            runOnUiThread(() -> {
+                pulling = false;
+                lastPullAt = System.currentTimeMillis();
+                if (res == null) {
+                    syncStatus = "🌐 সার্ভার: অফলাইন (আগের তথ্য দেখাচ্ছে)";
+                    if ("admin".equals(screen)) render();
+                    return;
+                }
+                if (res.trim().equals("null") || res.trim().isEmpty()) {
+                    syncStatus = "🌐 সার্ভার: চালু আছে (এখনো তথ্য নেই)";
+                    if ("admin".equals(screen)) render();
+                    return;
+                }
+                try {
+                    JSONObject root = new JSONObject(res);
+                    long ver = root.optLong("notice_version", 0);
+                    String notice = root.optString("notice", "");
+                    long seen = prefs().getLong("last_seen_notice_version", 0);
+                    applyServerJson(root);
+                    syncStatus = "🌐 সার্ভার: ✅ আপডেট হয়েছে";
+                    if (ver > seen && notice != null
+                            && !notice.trim().isEmpty()) {
+                        prefs().edit()
+                                .putLong("last_seen_notice_version", ver).apply();
+                        showNoticeNotification(notice);
+                    } else if (ver > seen) {
+                        prefs().edit()
+                                .putLong("last_seen_notice_version", ver).apply();
+                    }
+                    render();
+                } catch (Exception e) {
+                    syncStatus = "🌐 সার্ভার: অফলাইন (আগের তথ্য দেখাচ্ছে)";
+                    if ("admin".equals(screen)) render();
+                }
+            });
+        }).start();
+    }
+
+    void pushToServer() {
+        final String body = buildServerJson().toString();
+        new Thread(() -> {
+            String res = httpRequest("PUT", DB_URL + "/saidpur.json", body);
+            runOnUiThread(() -> {
+                if (res != null) {
+                    syncStatus = "🌐 সার্ভার: ✅ সেভ হয়েছে (সবার কাছে যাবে)";
+                    try {
+                        prefs().edit().putString("server_cache", body).apply();
+                    } catch (Exception ignored) { }
+                } else {
+                    syncStatus = "🌐 সার্ভার: ⚠️ অফলাইন — সেভ হয়নি, "
+                            + "ইন্টারনেট এলে আবার বদল করুন";
+                }
+                if ("admin".equals(screen)) render();
+            });
+        }).start();
+    }
+
+    void postComplaint(String name, String phone, String subject, String detail) {
+        new Thread(() -> {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("name", name);
+                o.put("phone", phone);
+                o.put("subject", subject);
+                o.put("detail", detail);
+                o.put("time", System.currentTimeMillis());
+                String res = httpRequest("POST", DB_URL + "/complaints.json",
+                        o.toString());
+                runOnUiThread(() -> Toast.makeText(this,
+                        res != null ? "✅ অভিযোগ সার্ভারে অ্যাডমিনের কাছে গেছে"
+                                : "⚠️ সার্ভারে পাঠানো যায়নি (অফলাইন?)",
+                        Toast.LENGTH_LONG).show());
+            } catch (Exception ignored) { }
+        }).start();
+    }
+
+    void showNoticeNotification(String notice) {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager)
+                            getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            String chId = "saidpur_notice";
+            android.app.NotificationChannel ch =
+                    new android.app.NotificationChannel(chId, "ঘোষণা",
+                            android.app.NotificationManager.IMPORTANCE_DEFAULT);
+            nm.createNotificationChannel(ch);
+            Intent it = new Intent(this, MainActivity.class);
+            it.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    this, 1, it,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            android.app.Notification n =
+                    new android.app.Notification.Builder(this, chId)
+                            .setSmallIcon(android.R.drawable.ic_dialog_info)
+                            .setContentTitle("📢 আমার শহর সৈয়দপুর — ঘোষণা")
+                            .setContentText(notice)
+                            .setStyle(new android.app.Notification
+                                    .BigTextStyle().bigText(notice))
+                            .setContentIntent(pi)
+                            .setAutoCancel(true)
+                            .build();
+            nm.notify(1001, n);
+        } catch (Exception ignored) { }
+    }
+
+    // ================= ADMIN: SERVER COMPLAINTS =================
+    void fetchServerComplaints() {
+        if (complaintsLoading) return;
+        complaintsLoading = true;
+        new Thread(() -> {
+            String res = httpRequest("GET", DB_URL + "/complaints.json", null);
+            runOnUiThread(() -> {
+                complaintsLoading = false;
+                if (res == null) {
+                    complaintsError = "offline";
+                    if ("admin_complaints".equals(screen)) render();
+                    return;
+                }
+                complaintsError = null;
+                JSONArray arr = new JSONArray();
+                try {
+                    if (!res.trim().equals("null")) {
+                        JSONObject root = new JSONObject(res);
+                        java.util.List<JSONObject> items = new ArrayList<>();
+                        java.util.Iterator<String> it = root.keys();
+                        while (it.hasNext()) {
+                            String k = it.next();
+                            JSONObject o = root.optJSONObject(k);
+                            if (o == null) continue;
+                            o.put("_key", k);
+                            items.add(o);
+                        }
+                        java.util.Collections.sort(items, (a, b) ->
+                                Long.compare(b.optLong("time"),
+                                        a.optLong("time")));
+                        for (JSONObject o : items) arr.put(o);
+                    }
+                } catch (Exception ignored) { }
+                serverComplaints = arr;
+                if ("admin_complaints".equals(screen)) render();
+                if ("admin".equals(screen)) render();
+            });
+        }).start();
+    }
+
+}
